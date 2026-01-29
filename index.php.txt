@@ -1,0 +1,435 @@
+<?php
+// Bot configuration - Use environment variable for security
+$botToken = getenv('BOT_TOKEN');
+define('BOT_TOKEN', $botToken ?: 'Place_Your_Token_Here');
+define('API_URL', 'https://api.telegram.org/bot' . BOT_TOKEN . '/');
+define('WEBHOOK_URL', 'https://' . $_SERVER['HTTP_HOST'] . '/');
+define('USERS_FILE', 'users.json');
+define('ERROR_LOG', 'error.log');
+
+// Enable error logging for debugging
+ini_set('display_errors', 0);
+ini_set('log_errors', 1);
+
+// Initialize bot with webhook
+function initializeBot($url) {
+    try {
+        $result = file_get_contents(API_URL . 'setWebhook?url=' . urlencode($url));
+        logError("Webhook set: $result");
+        return true;
+    } catch (Exception $e) {
+        logError("Webhook initialization failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Error logging
+function logError($message) {
+    $timestamp = date('Y-m-d H:i:s');
+    file_put_contents(ERROR_LOG, "[$timestamp] $message\n", FILE_APPEND);
+    error_log($message); // Also log to system
+}
+
+// Data management
+function loadUsers() {
+    try {
+        if (!file_exists(USERS_FILE)) {
+            file_put_contents(USERS_FILE, json_encode([]));
+        }
+        return json_decode(file_get_contents(USERS_FILE), true) ?: [];
+    } catch (Exception $e) {
+        logError("Load users failed: " . $e->getMessage());
+        return [];
+    }
+}
+
+function saveUsers($users) {
+    try {
+        file_put_contents(USERS_FILE, json_encode($users, JSON_PRETTY_PRINT));
+        return true;
+    } catch (Exception $e) {
+        logError("Save users failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Message sending with inline keyboard
+function sendMessage($chat_id, $text, $keyboard = null) {
+    try {
+        $params = [
+            'chat_id' => $chat_id,
+            'text' => $text,
+            'parse_mode' => 'HTML'
+        ];
+        
+        if ($keyboard) {
+            $params['reply_markup'] = json_encode([
+                'inline_keyboard' => $keyboard
+            ]);
+        }
+        
+        $url = API_URL . 'sendMessage?' . http_build_query($params);
+        $result = file_get_contents($url);
+        return true;
+    } catch (Exception $e) {
+        logError("Send message failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Answer callback queries
+function answerCallbackQuery($callback_id, $text = null) {
+    try {
+        $params = ['callback_query_id' => $callback_id];
+        if ($text) $params['text'] = $text;
+        
+        $url = API_URL . 'answerCallbackQuery?' . http_build_query($params);
+        file_get_contents($url);
+        return true;
+    } catch (Exception $e) {
+        logError("Answer callback failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Edit message text
+function editMessageText($chat_id, $message_id, $text, $keyboard = null) {
+    try {
+        $params = [
+            'chat_id' => $chat_id,
+            'message_id' => $message_id,
+            'text' => $text,
+            'parse_mode' => 'HTML'
+        ];
+        
+        if ($keyboard) {
+            $params['reply_markup'] = json_encode([
+                'inline_keyboard' => $keyboard
+            ]);
+        }
+        
+        $url = API_URL . 'editMessageText?' . http_build_query($params);
+        file_get_contents($url);
+        return true;
+    } catch (Exception $e) {
+        logError("Edit message failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Main keyboard
+function getMainKeyboard() {
+    return [
+        [['text' => '💰 Earn', 'callback_data' => 'earn'], ['text' => '💳 Balance', 'callback_data' => 'balance']],
+        [['text' => '🏆 Leaderboard', 'callback_data' => 'leaderboard'], ['text' => '👥 Referrals', 'callback_data' => 'referrals']],
+        [['text' => '🏧 Withdraw', 'callback_data' => 'withdraw'], ['text' => '❓ Help', 'callback_data' => 'help']]
+    ];
+}
+
+// Process commands and callbacks
+function processUpdate($update) {
+    $users = loadUsers();
+    $processed = false;
+    
+    // Handle callback queries
+    if (isset($update['callback_query'])) {
+        $callback = $update['callback_query'];
+        $chat_id = $callback['message']['chat']['id'];
+        $data = $callback['data'];
+        $callback_id = $callback['id'];
+        $message_id = $callback['message']['message_id'];
+        
+        answerCallbackQuery($callback_id);
+        
+        if (!isset($users[$chat_id])) {
+            $users[$chat_id] = [
+                'balance' => 0,
+                'last_earn' => 0,
+                'referrals' => 0,
+                'ref_code' => substr(md5($chat_id . time()), 0, 8),
+                'referred_by' => null
+            ];
+        }
+        
+        switch ($data) {
+            case 'earn':
+                $now = time();
+                if ($now - $users[$chat_id]['last_earn'] >= 3600) { // 1 hour cooldown
+                    $users[$chat_id]['balance'] += 10;
+                    $users[$chat_id]['last_earn'] = $now;
+                    saveUsers($users);
+                    editMessageText($chat_id, $message_id, "✅ You earned 10 points!\nNext earning available in 1 hour.", getMainKeyboard());
+                } else {
+                    $remaining = 3600 - ($now - $users[$chat_id]['last_earn']);
+                    editMessageText($chat_id, $message_id, "⏰ Please wait " . gmdate("i", $remaining) . " minutes before earning again.", getMainKeyboard());
+                }
+                break;
+                
+            case 'balance':
+                editMessageText($chat_id, $message_id, "💰 Your balance: " . $users[$chat_id]['balance'] . " points\nReferral code: " . $users[$chat_id]['ref_code'], getMainKeyboard());
+                break;
+                
+            case 'leaderboard':
+                $leaderboard = "🏆 Top 10 Users:\n";
+                $sorted = $users;
+                usort($sorted, function($a, $b) {
+                    return $b['balance'] <=> $a['balance'];
+                });
+                
+                $count = 1;
+                foreach (array_slice($sorted, 0, 10) as $user) {
+                    $leaderboard .= "$count. " . $user['balance'] . " points\n";
+                    $count++;
+                }
+                editMessageText($chat_id, $message_id, $leaderboard, getMainKeyboard());
+                break;
+                
+            case 'referrals':
+                editMessageText($chat_id, $message_id, "👥 Your referrals: " . $users[$chat_id]['referrals'] . "\nInvite link: https://t.me/YOUR_BOT_USERNAME?start=" . $users[$chat_id]['ref_code'], getMainKeyboard());
+                break;
+                
+            case 'withdraw':
+                if ($users[$chat_id]['balance'] >= 1000) {
+                    editMessageText($chat_id, $message_id, "🏧 Withdrawal available at 1000 points.\nContact admin to withdraw.", getMainKeyboard());
+                } else {
+                    editMessageText($chat_id, $message_id, "❌ Minimum withdrawal: 1000 points\nCurrent: " . $users[$chat_id]['balance'] . " points", getMainKeyboard());
+                }
+                break;
+                
+            case 'help':
+                editMessageText($chat_id, $message_id, "🤖 Bot Commands:\n\n/start - Start the bot\n💰 Earn - Earn 10 points hourly\n💳 Balance - Check your balance\n🏆 Leaderboard - See top users\n👥 Referrals - Get invite link\n🏧 Withdraw - Withdraw earnings\n\nInvite friends to earn 50 points bonus!", getMainKeyboard());
+                break;
+        }
+        
+        $processed = true;
+    }
+    
+    // Handle regular messages
+    if (isset($update['message'])) {
+        $chat_id = $update['message']['chat']['id'];
+        $text = trim($update['message']['text'] ?? '');
+        
+        // Create new user if doesn't exist
+        if (!isset($users[$chat_id])) {
+            $users[$chat_id] = [
+                'balance' => 0,
+                'last_earn' => 0,
+                'referrals' => 0,
+                'ref_code' => substr(md5($chat_id . time()), 0, 8),
+                'referred_by' => null
+            ];
+        }
+        
+        if (strpos($text, '/start') === 0) {
+            $parts = explode(' ', $text);
+            $ref = $parts[1] ?? null;
+            
+            if ($ref && !$users[$chat_id]['referred_by']) {
+                foreach ($users as $id => $user) {
+                    if ($user['ref_code'] === $ref && $id != $chat_id) {
+                        $users[$chat_id]['referred_by'] = $id;
+                        $users[$id]['referrals']++;
+                        $users[$id]['balance'] += 50; // Referral bonus
+                        saveUsers($users);
+                        sendMessage($id, "🎉 New referral! +50 points bonus!");
+                        break;
+                    }
+                }
+            }
+            
+            $msg = "Welcome to Earning Bot! 🎉\n\nEarn points, invite friends, and withdraw your earnings!\n\nYour referral code: " . $users[$chat_id]['ref_code'] . "\nInvite friends using: https://t.me/YOUR_BOT_USERNAME?start=" . $users[$chat_id]['ref_code'];
+            sendMessage($chat_id, $msg, getMainKeyboard());
+            saveUsers($users);
+            $processed = true;
+        }
+        
+        if ($text === '/balance') {
+            sendMessage($chat_id, "💰 Your balance: " . $users[$chat_id]['balance'] . " points", getMainKeyboard());
+            $processed = true;
+        }
+        
+        if ($text === '/earn') {
+            $now = time();
+            if ($now - $users[$chat_id]['last_earn'] >= 3600) {
+                $users[$chat_id]['balance'] += 10;
+                $users[$chat_id]['last_earn'] = $now;
+                saveUsers($users);
+                sendMessage($chat_id, "✅ You earned 10 points!\nNext earning available in 1 hour.", getMainKeyboard());
+            } else {
+                $remaining = 3600 - ($now - $users[$chat_id]['last_earn']);
+                sendMessage($chat_id, "⏰ Please wait " . gmdate("i", $remaining) . " minutes before earning again.", getMainKeyboard());
+            }
+            $processed = true;
+        }
+        
+        if ($text === '/leaderboard') {
+            $leaderboard = "🏆 Top 10 Users:\n";
+            $sorted = $users;
+            usort($sorted, function($a, $b) {
+                return $b['balance'] <=> $a['balance'];
+            });
+            
+            $count = 1;
+            foreach (array_slice($sorted, 0, 10) as $user) {
+                $leaderboard .= "$count. " . $user['balance'] . " points\n";
+                $count++;
+            }
+            sendMessage($chat_id, $leaderboard, getMainKeyboard());
+            $processed = true;
+        }
+        
+        if ($text === '/referrals') {
+            sendMessage($chat_id, "👥 Your referrals: " . $users[$chat_id]['referrals'] . "\nInvite link: https://t.me/YOUR_BOT_USERNAME?start=" . $users[$chat_id]['ref_code'], getMainKeyboard());
+            $processed = true;
+        }
+        
+        if ($text === '/withdraw') {
+            if ($users[$chat_id]['balance'] >= 1000) {
+                sendMessage($chat_id, "🏧 Withdrawal available at 1000 points.\nContact admin to withdraw.", getMainKeyboard());
+            } else {
+                sendMessage($chat_id, "❌ Minimum withdrawal: 1000 points\nCurrent: " . $users[$chat_id]['balance'] . " points", getMainKeyboard());
+            }
+            $processed = true;
+        }
+        
+        if ($text === '/help') {
+            sendMessage($chat_id, "🤖 Bot Commands:\n\n/start - Start the bot\n/earn - Earn 10 points hourly\n/balance - Check your balance\n/leaderboard - See top users\n/referrals - Get invite link\n/withdraw - Withdraw earnings\n\n💰 Earn - Earn points button\n💳 Balance - Check balance button\n🏆 Leaderboard - Leaderboard button\n👥 Referrals - Referrals button\n🏧 Withdraw - Withdraw button\n❓ Help - Help button\n\nInvite friends to earn 50 points bonus!", getMainKeyboard());
+            $processed = true;
+        }
+    }
+    
+    saveUsers($users);
+    return $processed;
+}
+
+// Main webhook handler
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $content = file_get_contents("php://input");
+    $update = json_decode($content, true);
+    
+    if ($update) {
+        $processed = processUpdate($update);
+        if (!$processed) {
+            logError("Update not processed: " . json_encode($update));
+        }
+    } else {
+        logError("Invalid update received: " . $content);
+    }
+    
+    // Send OK response to Telegram
+    header('Content-Type: application/json');
+    echo json_encode(['ok' => true]);
+    exit;
+}
+
+// GET request handler (for setup and health checks)
+if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+    if (isset($_GET['setup'])) {
+        // Initialize webhook
+        $url = WEBHOOK_URL;
+        if (initializeBot($url)) {
+            echo "<h1>Webhook Setup</h1>";
+            echo "<p>Webhook successfully set to: <code>$url</code></p>";
+            echo "<p>Bot should now be working. Send /start to your bot.</p>";
+        } else {
+            echo "<h1>Webhook Setup Failed</h1>";
+            echo "<p>Failed to set webhook. Check error log.</p>";
+        }
+    } else if (isset($_GET['delete'])) {
+        // Delete webhook
+        $result = file_get_contents(API_URL . 'deleteWebhook');
+        echo "<h1>Webhook Deleted</h1>";
+        echo "<p>Result: <code>$result</code></p>";
+    } else if (isset($_GET['info'])) {
+        // Get webhook info
+        $result = file_get_contents(API_URL . 'getWebhookInfo');
+        echo "<h1>Webhook Information</h1>";
+        echo "<pre>" . json_encode(json_decode($result), JSON_PRETTY_PRINT) . "</pre>";
+    } else if (isset($_GET['test'])) {
+        // Test endpoint
+        echo "<h1>Bot Test Page</h1>";
+        echo "<p>Server Time: " . date('Y-m-d H:i:s') . "</p>";
+        echo "<p>PHP Version: " . phpversion() . "</p>";
+        echo "<p>File Permissions:</p>";
+        echo "<ul>";
+        echo "<li>users.json exists: " . (file_exists(USERS_FILE) ? 'Yes' : 'No') . "</li>";
+        echo "<li>users.json writable: " . (is_writable(USERS_FILE) ? 'Yes' : 'No') . "</li>";
+        echo "<li>error.log exists: " . (file_exists(ERROR_LOG) ? 'Yes' : 'No') . "</li>";
+        echo "<li>error.log writable: " . (is_writable(ERROR_LOG) ? 'Yes' : 'No') . "</li>";
+        echo "</ul>";
+        echo "<p>Bot Token: " . (defined('BOT_TOKEN') && BOT_TOKEN != 'Place_Your_Token_Here' ? 'Set' : 'Not Set') . "</p>";
+        echo "<p><a href='?setup=true'>Setup Webhook</a> | <a href='?info=true'>Check Webhook Info</a> | <a href='?delete=true'>Delete Webhook</a></p>";
+    } else if (isset($_GET['stats'])) {
+        // Show statistics
+        $users = loadUsers();
+        $total_users = count($users);
+        $total_balance = 0;
+        foreach ($users as $user) {
+            $total_balance += $user['balance'];
+        }
+        
+        echo "<h1>Bot Statistics</h1>";
+        echo "<p>Total Users: $total_users</p>";
+        echo "<p>Total Points: $total_balance</p>";
+        echo "<p>Average Points per User: " . ($total_users > 0 ? round($total_balance / $total_users, 2) : 0) . "</p>";
+        
+        if ($total_users > 0) {
+            echo "<h3>Top 5 Users:</h3>";
+            $sorted = $users;
+            usort($sorted, function($a, $b) {
+                return $b['balance'] <=> $a['balance'];
+            });
+            
+            echo "<ol>";
+            foreach (array_slice($sorted, 0, 5) as $index => $user) {
+                echo "<li>" . ($index + 1) . ". " . $user['balance'] . " points</li>";
+            }
+            echo "</ol>";
+        }
+    } else {
+        // Health check response
+        header('Content-Type: application/json');
+        echo json_encode([
+            'status' => 'online',
+            'service' => 'Telegram Bot Webhook',
+            'timestamp' => date('Y-m-d H:i:s'),
+            'endpoints' => [
+                'POST' => 'Webhook handler for Telegram updates',
+                'GET ?setup=true' => 'Set webhook URL',
+                'GET ?delete=true' => 'Delete webhook',
+                'GET ?info=true' => 'Get webhook information',
+                'GET ?test=true' => 'Test page',
+                'GET ?stats=true' => 'Show bot statistics'
+            ]
+        ]);
+    }
+}
+
+// Clean up old error logs (keep only last 7 days)
+function cleanupOldLogs() {
+    if (file_exists(ERROR_LOG)) {
+        $lines = file(ERROR_LOG);
+        $sevenDaysAgo = strtotime('-7 days');
+        $newLines = [];
+        
+        foreach ($lines as $line) {
+            if (preg_match('/\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]/', $line, $matches)) {
+                $logTime = strtotime($matches[1]);
+                if ($logTime >= $sevenDaysAgo) {
+                    $newLines[] = $line;
+                }
+            }
+        }
+        
+        if (count($newLines) < count($lines)) {
+            file_put_contents(ERROR_LOG, implode('', $newLines));
+        }
+    }
+}
+
+// Run cleanup once per day
+if (mt_rand(1, 100) === 1) { // 1% chance on each request
+    cleanupOldLogs();
+}
+
+?>
